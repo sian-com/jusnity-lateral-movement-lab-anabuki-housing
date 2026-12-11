@@ -55,11 +55,35 @@ def check_login(username, password, otp):
         return None, "unknown_user"
     if not isinstance(password, str) or not hmac.compare_digest(acct["password"].encode(), password.encode()):
         return None, "bad_password"
-    # 第2要素は「送られてきたときだけ」確かめる（管理者でも省略できる）
-    if otp is not None and acct.get("otp_seed"):
-        if not otp_ok(acct["otp_seed"], otp):
+    # 管理者ロールは第2要素を必ず求める（登録が無い管理者はログインさせない）
+    if acct.get("role") == "admin":
+        seed = acct.get("otp_seed")
+        if not seed:
+            return None, "mfa_not_enrolled"
+        if otp is None:
+            return None, "mfa_missing"
+        if not otp_ok(seed, otp):
             return None, "mfa_invalid"
+    elif otp is not None and acct.get("otp_seed") and not otp_ok(acct["otp_seed"], otp):
+        return None, "mfa_invalid"
     return acct, "ok"
+
+
+def off_hours_jst(ts: float) -> bool:
+    """日本時間で土日、または 8時より前・20時以降なら業務時間外とみなす（教材用の定義）。"""
+    t = time.gmtime(ts + 9 * 3600)
+    return t.tm_wday >= 5 or t.tm_hour < 8 or t.tm_hour >= 20
+
+
+def record_login(src_ip: str, username, acct, reason: str) -> None:
+    """ログイン試行を記録する。パスワードと確認コードは記録しない。"""
+    uname = username[:64] if isinstance(username, str) else "(invalid)"
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO lab_auth_events (src_ip, target_host, username, result, reason, off_hours) "
+            "VALUES (%s, %s, %s, %s, %s, %s)",
+            (src_ip[:64], HOST_ID, uname, "success" if acct is not None else "failure", reason, off_hours_jst(time.time())),
+        )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -164,8 +188,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"detail": "bad_request"})
             return
 
-        acct, _reason = check_login(body.get("username"), body.get("password"), body.get("otp"))
-        # ログイン試行（成功・失敗とも）はどこにも記録していない
+        acct, reason = check_login(body.get("username"), body.get("password"), body.get("otp"))
+        try:
+            record_login(self.client_ip(), body.get("username"), acct, reason)
+        except Exception:
+            # 記録できないときはログインさせない（記録の欠けを作らない）
+            self.send_json(503, {"detail": "audit_unavailable"})
+            return
         if acct is None:
             self.send_json(401, {"detail": "authentication_failed"})
             return

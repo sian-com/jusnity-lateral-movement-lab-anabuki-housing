@@ -36,7 +36,7 @@ CREATE TABLE lab_ops_heartbeat (
 );
 INSERT INTO lab_ops_heartbeat (id, note) VALUES (1, 'nightly job ok');
 
--- ログイン試行の記録先（表はあるが、アプリは書き込んでいない）
+-- ログイン試行の記録先（アプリは追記だけできる）
 CREATE TABLE lab_auth_events (
     event_id    BIGSERIAL PRIMARY KEY,
     at          TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -48,13 +48,20 @@ CREATE TABLE lab_auth_events (
     off_hours   BOOLEAN
 );
 
--- アプリ（fs01）が使う接続ロール
+-- 既定で PUBLIC に付く接続権を外し、使うロールにだけ与える
+REVOKE ALL ON DATABASE lab_core FROM PUBLIC;
+
+-- アプリ（fs01）が使う接続ロール：読む表と記録の追記だけ
 CREATE ROLE lab_app LOGIN PASSWORD 'demo_app_db_pass';
 GRANT CONNECT ON DATABASE lab_core TO lab_app;
 GRANT USAGE ON SCHEMA public TO lab_app;
 GRANT SELECT ON lab_customer_records, lab_files TO lab_app;
-GRANT SELECT, INSERT ON lab_auth_events TO lab_app;
+GRANT INSERT ON lab_auth_events TO lab_app;
 GRANT USAGE ON SEQUENCE lab_auth_events_event_id_seq TO lab_app;
 
--- 夜間処理の運用アカウント：ファイルサーバーと同じパスワードを使い回し、DB でも管理者権限を持つ
-CREATE ROLE lab_ops LOGIN SUPERUSER PASSWORD 'demo_shared_ops_pass';
+-- 夜間処理の運用アカウント：DB だけのパスワードにし、管理者権限を外して運用の表だけを読める
+CREATE ROLE lab_ops LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+    PASSWORD 'demo_ops_db_only_pass';
+GRANT CONNECT ON DATABASE lab_core TO lab_ops;
+GRANT USAGE ON SCHEMA public TO lab_ops;
+GRANT SELECT ON lab_ops_heartbeat TO lab_ops;

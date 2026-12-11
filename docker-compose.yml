@@ -1,7 +1,10 @@
-name: jusnity-lab-d73-main
+name: jusnity-lab-d73-solution
 
 # 教材用の小さなネットワーク。group_pc は「グループ側の端末（侵入済みの踏み台に見立てたもの）」、
-# fs01 と db は「本社側のサーバー」。main ではすべてが1つの平らなネットワークにいる。
+# fs01 と db は「本社側のサーバー」。solution ではネットワークを3つに分ける。
+#   lab_edge  : ホストからの入口（gateway だけ）
+#   lab_core  : 本社側（gateway・fs01・db）。internal で外へ出る経路なし
+#   lab_group : グループ側（group_pc だけ）。internal で本社側への経路なし
 services:
   db:
     image: postgres:16-alpine
@@ -12,7 +15,7 @@ services:
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
     networks:
-      - lab_flat
+      - lab_core
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_core"]
       interval: 2s
@@ -23,13 +26,13 @@ services:
     build: ./app
     environment:
       DATABASE_URL: postgresql://lab_app:demo_app_db_pass@db:5432/lab_core
-      LAB_VARIANT: vulnerable-main
+      LAB_VARIANT: hardened-solution
       LAB_HOST_ID: fs01
     depends_on:
       db:
         condition: service_healthy
     networks:
-      - lab_flat
+      - lab_core
 
   gateway:
     image: nginx:1.27-alpine
@@ -40,7 +43,8 @@ services:
     ports:
       - "127.0.0.1:${LAB_PORT:-22380}:8080"
     networks:
-      - lab_flat
+      - lab_edge
+      - lab_core
 
   group_pc:
     image: python:3.12-slim
@@ -49,7 +53,11 @@ services:
     volumes:
       - ./group_pc/ops.env:/srv/lab/ops.env:ro
     networks:
-      - lab_flat
+      - lab_group
 
 networks:
-  lab_flat: {}
+  lab_edge: {}
+  lab_core:
+    internal: true
+  lab_group:
+    internal: true

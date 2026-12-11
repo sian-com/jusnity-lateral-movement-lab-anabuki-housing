@@ -1,5 +1,5 @@
 {
   "lab_fs_admin": {"password": "demo_fs_admin_pass", "role": "admin", "otp_seed": "demo_otp_seed_fs_admin"},
-  "lab_ops": {"password": "demo_shared_ops_pass", "role": "admin"},
+  "lab_ops": {"password": "demo_ops_fs01_only_pass", "role": "ops"},
   "lab_staff": {"password": "demo_staff_pass", "role": "staff"}
 }
