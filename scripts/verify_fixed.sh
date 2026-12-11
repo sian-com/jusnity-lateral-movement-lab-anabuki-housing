@@ -174,29 +174,51 @@ if st != 403 or "山田 太郎" in str(body):
     sys.exit("FAIL: lab_ops admin export expected 403, got %s" % st)
 print("PASS [2a]: fs01 rejects the shared password; lab_ops (own password) is role ops: maint 200, admin export 403.")
 PY
-set +e
-shared_out="$($DC exec -T -e PGPASSWORD=demo_shared_ops_pass db psql -h 127.0.0.1 -U lab_ops -d lab_core -t -A -c "SELECT 1" 2>&1)"
-shared_rc=$?
-set -e
-if [[ "$shared_rc" -eq 0 || "$shared_out" != *'password authentication failed for user "lab_ops"'* ]]; then
-  echo "FAIL: shared password for lab_ops on db expected auth failure, got rc=${shared_rc} out=${shared_out}" >&2
-  exit 1
-fi
-own_out="$($DC exec -T -e PGPASSWORD=demo_ops_db_only_pass db psql -h 127.0.0.1 -U lab_ops -d lab_core -t -A -c "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)::text || ':' || (SELECT count(*) FROM lab_ops_heartbeat)::text")"
-if [[ "$own_out" != "false:1" ]]; then
-  echo "FAIL: lab_ops (db-only password) expected non-superuser reading heartbeat, got ${own_out}" >&2
-  exit 1
-fi
-for tbl in lab_customer_records lab_auth_events lab_files; do
-  set +e
-  deny_out="$($DC exec -T -e PGPASSWORD=demo_ops_db_only_pass db psql -h 127.0.0.1 -U lab_ops -d lab_core -v VERBOSITY=verbose -t -A -c "SELECT count(*) FROM ${tbl}" 2>&1)"
-  deny_rc=$?
-  set -e
-  if [[ "$deny_rc" -eq 0 || "$deny_out" != *"ERROR:  42501"* ]]; then
-    echo "FAIL: lab_ops SELECT ${tbl} expected SQLSTATE 42501, got rc=${deny_rc} out=${deny_out}" >&2
-    exit 1
-  fi
-done
+# db コンテナ内の 127.0.0.1 は公式イメージの既定で trust（パスワードを確かめない）なので、fs01 から db:5432 へネットワーク越しに確かめる
+cat > "$TMP_DIR/dbprobe.py" <<'PY'
+import json, sys
+import psycopg
+user, pw = sys.argv[1], sys.argv[2]
+out = {"connected": False, "error": None, "results": []}
+try:
+    conn = psycopg.connect(host="db", port=5432, dbname="lab_core", user=user, password=pw, connect_timeout=3, autocommit=True)
+except psycopg.Error as e:
+    msg = str(e)
+    out["error"] = e.sqlstate or ("28P01" if "password authentication failed" in msg else "28000" if "not permitted to log in" in msg else "connect_error")
+    print(json.dumps(out))
+    sys.exit(0)
+out["connected"] = True
+with conn:
+    for q in sys.argv[3:]:
+        try:
+            row = conn.execute(q).fetchone()
+            out["results"].append({"ok": True, "value": None if row is None else str(row[0])})
+        except psycopg.Error as e:
+            out["results"].append({"ok": False, "sqlstate": e.sqlstate})
+print(json.dumps(out))
+PY
+$DC exec -T fs01 python3 - lab_ops demo_shared_ops_pass "SELECT 1" < "$TMP_DIR/dbprobe.py" > "$TMP_DIR/db_shared.json"
+$DC exec -T fs01 python3 - lab_ops demo_ops_db_only_pass \
+  "SELECT rolsuper FROM pg_roles WHERE rolname = current_user" \
+  "SELECT count(*) FROM lab_ops_heartbeat" \
+  "SELECT count(*) FROM lab_customer_records" \
+  "SELECT count(*) FROM lab_auth_events" \
+  "SELECT count(*) FROM lab_files" < "$TMP_DIR/dbprobe.py" > "$TMP_DIR/db_own.json"
+python3 - "$TMP_DIR/db_shared.json" "$TMP_DIR/db_own.json" <<'PY'
+import json, sys
+def last(path):
+    lines = open(path).read().strip().splitlines()
+    if not lines:
+        sys.exit("FAIL: db probe produced no output (%s)" % path)
+    return json.loads(lines[-1])
+shared, own = last(sys.argv[1]), last(sys.argv[2])
+if shared.get("connected") is not False or shared.get("error") != "28P01":
+    sys.exit("FAIL: shared password for lab_ops on db:5432 expected 28P01, got %s" % shared)
+want = [{"ok": True, "value": "False"}, {"ok": True, "value": "1"},
+        {"ok": False, "sqlstate": "42501"}, {"ok": False, "sqlstate": "42501"}, {"ok": False, "sqlstate": "42501"}]
+if own.get("connected") is not True or own.get("results") != want:
+    sys.exit("FAIL: lab_ops (db-only password) expected non-superuser, heartbeat only, 3 tables denied; got %s" % own)
+PY
 echo "PASS [2b]: db rejects the shared password; lab_ops is NOSUPERUSER, reads lab_ops_heartbeat only (3 tables denied with 42501)."
 
 echo "=== [3] L3 authentication: admin requires a valid second factor; normal logins still work ==="
