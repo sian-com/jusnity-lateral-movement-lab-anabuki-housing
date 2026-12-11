@@ -77,12 +77,13 @@ def off_hours_jst(ts: float) -> bool:
 
 def record_login(src_ip: str, username, acct, reason: str) -> None:
     """ログイン試行を記録する。パスワードと確認コードは記録しない。"""
-    uname = username[:64] if isinstance(username, str) else "(invalid)"
+    uname = username.replace("\x00", "")[:64] if isinstance(username, str) else "(invalid)"
+    clean_ip = (src_ip or "").replace("\x00", "")[:64]
     with db() as conn:
         conn.execute(
             "INSERT INTO lab_auth_events (src_ip, target_host, username, result, reason, off_hours) "
             "VALUES (%s, %s, %s, %s, %s, %s)",
-            (src_ip[:64], HOST_ID, uname, "success" if acct is not None else "failure", reason, off_hours_jst(time.time())),
+            (clean_ip, HOST_ID, uname, "success" if acct is not None else "failure", reason, off_hours_jst(time.time())),
         )
 
 
@@ -138,6 +139,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/files":
+            if s["role"] not in ("staff", "admin"):
+                self.send_json(403, {"detail": "forbidden"})
+                return
             with db() as conn:
                 rows = conn.execute(
                     "SELECT file_id, file_name, owner_dept, classification FROM lab_files ORDER BY file_id"
