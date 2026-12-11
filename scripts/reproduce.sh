@@ -94,16 +94,44 @@ if d.get("export_status") != 200 or len(d.get("export_names", [])) != 5 or "山�
 print("REPRODUCED [1]: group_pc reached fs01 and db directly; leftover ops credential (password only) exported %d records." % len(d["export_names"]))
 PY
 
-echo "=== [2] Privilege layer: the same shared password is a DB superuser too ==="
-set +e
-db_out="$($DC exec -T -e PGPASSWORD=demo_shared_ops_pass db psql -h 127.0.0.1 -U lab_ops -d lab_core -t -A -c "SELECT rolsuper::text || ':' || (SELECT count(*) FROM lab_customer_records)::text FROM pg_roles WHERE rolname = current_user" 2>&1)"
-db_rc=$?
-set -e
-if [[ "$db_rc" -ne 0 || "$db_out" != "true:5" ]]; then
-  echo "FAIL: expected lab_ops (shared password) to be a DB superuser reading 5 records, got rc=${db_rc} out=${db_out}" >&2
-  exit 1
-fi
-echo "REPRODUCED [2]: lab_ops with the shared password is SUPERUSER on db and reads all records."
+echo "=== [2] Privilege layer: the same shared password is a DB superuser too (checked over the network from fs01 to db:5432) ==="
+# db コンテナ内の 127.0.0.1 は公式イメージの既定で trust（パスワードを確かめない）なので、ネットワーク越しに接続して確かめる
+cat > "$TMP_DIR/dbprobe.py" <<'PY'
+import json, sys
+import psycopg
+user, pw = sys.argv[1], sys.argv[2]
+out = {"connected": False, "error": None, "results": []}
+try:
+    conn = psycopg.connect(host="db", port=5432, dbname="lab_core", user=user, password=pw, connect_timeout=3, autocommit=True)
+except psycopg.Error as e:
+    msg = str(e)
+    out["error"] = e.sqlstate or ("28P01" if "password authentication failed" in msg else "28000" if "not permitted to log in" in msg else "connect_error")
+    print(json.dumps(out))
+    sys.exit(0)
+out["connected"] = True
+with conn:
+    for q in sys.argv[3:]:
+        try:
+            row = conn.execute(q).fetchone()
+            out["results"].append({"ok": True, "value": None if row is None else str(row[0])})
+        except psycopg.Error as e:
+            out["results"].append({"ok": False, "sqlstate": e.sqlstate})
+print(json.dumps(out))
+PY
+$DC exec -T fs01 python3 - lab_ops demo_shared_ops_pass \
+  "SELECT rolsuper FROM pg_roles WHERE rolname = current_user" \
+  "SELECT count(*) FROM lab_customer_records" < "$TMP_DIR/dbprobe.py" > "$TMP_DIR/db_shared.json"
+python3 - "$TMP_DIR/db_shared.json" <<'PY'
+import json, sys
+lines = open(sys.argv[1]).read().strip().splitlines()
+if not lines:
+    sys.exit("FAIL: db probe produced no output")
+d = json.loads(lines[-1])
+want = [{"ok": True, "value": "True"}, {"ok": True, "value": "5"}]
+if d.get("connected") is not True or d.get("results") != want:
+    sys.exit("FAIL: expected lab_ops (shared password) to log in to db as SUPERUSER and read 5 records, got %s" % d)
+print("REPRODUCED [2]: the shared password logs in to db:5432 as lab_ops (SUPERUSER) and reads all 5 records.")
+PY
 
 echo "=== [3] Authentication layer: admin account logs in with password only (second factor not enforced) ==="
 python3 - <<'PY'
